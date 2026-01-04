@@ -1,0 +1,589 @@
+(() => {
+  // ---------- Utilities ----------
+  const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+
+  // Deterministic PRNG for Daily mode
+  function mulberry32(seed) {
+    return function () {
+      let t = (seed += 0x6D2B79F5);
+      t = Math.imul(t ^ (t >>> 15), t | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  function yyyymmddLocal() {
+    const d = new Date();
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, "0");
+    const day = String(d.getDate()).padStart(2, "0");
+    return `${y}${m}${day}`;
+  }
+
+  function dailySeedFromDate() {
+    // Simple numeric seed from YYYYMMDD
+    return parseInt(yyyymmddLocal(), 10);
+  }
+
+  // ---------- DOM ----------
+  const canvas = document.getElementById("c");
+  const ctx = canvas.getContext("2d");
+
+  const overlay = document.getElementById("overlay");
+  const cardTitle = document.getElementById("cardTitle");
+  const cardText = document.getElementById("cardText");
+  const playEndlessBtn = document.getElementById("playEndless");
+  const playDailyBtn = document.getElementById("playDaily");
+  const dailyHint = document.getElementById("dailyHint");
+
+  const modePill = document.getElementById("modePill");
+  const bestPill = document.getElementById("bestPill");
+
+  // ---------- Game State ----------
+  const state = {
+    running: false,
+    mode: "endless", // 'endless' | 'daily'
+    width: 0,
+    height: 0,
+    dpr: Math.max(1, Math.min(2, window.devicePixelRatio || 1)),
+
+    // Player
+    x: 0,
+    y: 0,
+    vy: 0,
+    r: 14,
+
+    // Physics
+    gravity: 1300,        // px/s^2
+    thrust: -420,         // px/s (instant impulse)
+    maxFall: 900,         // terminal-ish velocity
+    baseScroll: 240,      // px/s
+    scroll: 240,          // px/s dynamic
+    tapLockMs: 0,
+
+    // Light system
+    light: 1.0,           // 0..1
+    lightDrainOnHit: 0.28, // per collision (chunk)
+    lightRegenPerSec: 0.14, // when clean / calm
+    lightRegenCoastBonus: 0.08, // extra when not tapping recently
+    lightFloor: 0.0,
+
+    // Obstacles
+    pipes: [],
+    pipeW: 78,
+    gapBase: 190,
+    gapTightenPerScore: 0.8,  // gets slightly harder
+    spawnEvery: 1.25,         // seconds
+    spawnTimer: 0,
+
+    // Daily deterministic
+    rng: Math.random,
+    dailyAttemptsLeft: 3,
+
+    // Scoring
+    score: 0,
+    best: 0,
+    passed: new Set(),   // pipe ids passed
+
+    // Feedback
+    lastHitAt: -999,
+    message: "",
+    messageT: 0,
+
+    // Audio (super light)
+    muted: false,
+    ac: null,
+  };
+
+  const STORAGE = {
+    best: "dailywalk_best_v1",
+    daily: "dailywalk_daily_v1",
+  };
+
+  function loadBest() {
+    const v = parseInt(localStorage.getItem(STORAGE.best) || "0", 10);
+    state.best = Number.isFinite(v) ? v : 0;
+    bestPill.textContent = `Best: ${state.best}`;
+  }
+
+  function saveBest() {
+    localStorage.setItem(STORAGE.best, String(state.best));
+    bestPill.textContent = `Best: ${state.best}`;
+  }
+
+  function loadDailyMeta() {
+    const raw = localStorage.getItem(STORAGE.daily);
+    const today = yyyymmddLocal();
+    if (!raw) {
+      state.dailyAttemptsLeft = 3;
+      localStorage.setItem(STORAGE.daily, JSON.stringify({ date: today, attemptsLeft: 3 }));
+      return;
+    }
+    try {
+      const obj = JSON.parse(raw);
+      if (obj.date !== today) {
+        state.dailyAttemptsLeft = 3;
+        localStorage.setItem(STORAGE.daily, JSON.stringify({ date: today, attemptsLeft: 3 }));
+      } else {
+        state.dailyAttemptsLeft = clamp(obj.attemptsLeft ?? 3, 0, 3);
+      }
+    } catch {
+      state.dailyAttemptsLeft = 3;
+      localStorage.setItem(STORAGE.daily, JSON.stringify({ date: today, attemptsLeft: 3 }));
+    }
+  }
+
+  function saveDailyMeta() {
+    const today = yyyymmddLocal();
+    localStorage.setItem(STORAGE.daily, JSON.stringify({ date: today, attemptsLeft: state.dailyAttemptsLeft }));
+  }
+
+  // ---------- Canvas sizing ----------
+  function resize() {
+    const rect = canvas.getBoundingClientRect();
+    state.width = Math.floor(rect.width);
+    state.height = Math.floor(rect.height);
+
+    canvas.width = Math.floor(state.width * state.dpr);
+    canvas.height = Math.floor(state.height * state.dpr);
+    ctx.setTransform(state.dpr, 0, 0, state.dpr, 0, 0);
+  }
+
+  // ---------- Game setup ----------
+  function resetRun() {
+    state.pipes = [];
+    state.passed.clear();
+    state.spawnTimer = 0;
+    state.score = 0;
+
+    state.x = Math.round(state.width * 0.28);
+    state.y = Math.round(state.height * 0.45);
+    state.vy = 0;
+
+    state.light = 1.0;
+    state.scroll = state.baseScroll;
+
+    state.message = "";
+    state.messageT = 0;
+    state.lastHitAt = -999;
+
+    // Create initial obstacles quickly so it starts feeling alive
+    for (let i = 0; i < 3; i++) {
+      spawnPipe(state.width + i * 260);
+    }
+  }
+
+  function setMode(mode) {
+    state.mode = mode;
+    modePill.textContent = `Mode: ${mode === "daily" ? "Daily Walk" : "Endless"}`;
+
+    if (mode === "daily") {
+      const seed = dailySeedFromDate();
+      state.rng = mulberry32(seed);
+      loadDailyMeta();
+      dailyHint.textContent = `Today: ${yyyymmddLocal().slice(0,4)}-${yyyymmddLocal().slice(4,6)}-${yyyymmddLocal().slice(6,8)} • Attempts left: ${state.dailyAttemptsLeft}/3`;
+    } else {
+      state.rng = Math.random;
+      dailyHint.textContent = "";
+    }
+  }
+
+  // ---------- Obstacles ----------
+  let pipeId = 0;
+  function spawnPipe(x) {
+    const gap = clamp(state.gapBase - state.score * state.gapTightenPerScore, 132, state.gapBase);
+    const margin = 70;
+    const minY = margin + gap * 0.35;
+    const maxY = state.height - margin - gap * 0.35;
+
+    // Center of gap
+    const gy = minY + (maxY - minY) * state.rng();
+
+    const p = {
+      id: pipeId++,
+      x,
+      w: state.pipeW,
+      gapY: gy,
+      gapH: gap,
+      hitThisFrame: false,
+    };
+    state.pipes.push(p);
+  }
+
+  // ---------- Input ----------
+  function flap() {
+    if (!state.running) return;
+
+    // tiny lock to avoid ultra-high-frequency input glitches
+    const now = performance.now();
+    if (now < state.tapLockMs) return;
+    state.tapLockMs = now + 40;
+
+    state.vy = state.thrust * (0.88 + 0.28 * state.light); // weaker when light is low
+  }
+
+  function toggleMute() {
+    state.muted = !state.muted;
+    showMessage(state.muted ? "Muted" : "Sound on", 0.9);
+  }
+
+  // ---------- Audio ----------
+  function beep(freq = 440, dur = 0.05, gain = 0.03) {
+    if (state.muted) return;
+    try {
+      if (!state.ac) state.ac = new (window.AudioContext || window.webkitAudioContext)();
+      const ac = state.ac;
+      const o = ac.createOscillator();
+      const g = ac.createGain();
+      o.type = "sine";
+      o.frequency.value = freq;
+      g.gain.value = gain;
+      o.connect(g);
+      g.connect(ac.destination);
+      o.start();
+      o.stop(ac.currentTime + dur);
+    } catch { /* ignore */ }
+  }
+
+  // ---------- Messaging ----------
+  function showMessage(text, seconds = 1.1) {
+    state.message = text;
+    state.messageT = seconds;
+  }
+
+  // ---------- Collision ----------
+  function circleRectCollide(cx, cy, r, rx, ry, rw, rh) {
+    const nx = clamp(cx, rx, rx + rw);
+    const ny = clamp(cy, ry, ry + rh);
+    const dx = cx - nx;
+    const dy = cy - ny;
+    return dx * dx + dy * dy <= r * r;
+  }
+
+  function applyHit() {
+    const now = performance.now() / 1000;
+    if (now - state.lastHitAt < 0.2) return; // prevent multi-hits in same spot
+    state.lastHitAt = now;
+
+    state.light = clamp(state.light - state.lightDrainOnHit, state.lightFloor, 1);
+    state.vy *= 0.72; // "stumble"
+    beep(180, 0.05, 0.04);
+    showMessage("You slipped. Stay steady.", 1.1);
+
+    // If light is gone, end run (gentle)
+    if (state.light <= 0.001) endRun("Your light faded.");
+  }
+
+  // ---------- Run flow ----------
+  function startRun() {
+    if (state.mode === "daily") {
+      loadDailyMeta();
+      if (state.dailyAttemptsLeft <= 0) {
+        overlayOn(
+          "Daily Walk",
+          "No attempts left today.\nCome back tomorrow.",
+          false
+        );
+        dailyHint.textContent = `Attempts left: 0/3`;
+        return;
+      }
+      state.dailyAttemptsLeft -= 1;
+      saveDailyMeta();
+      dailyHint.textContent = `Attempts left: ${state.dailyAttemptsLeft}/3`;
+    }
+
+    resetRun();
+    state.running = true;
+    overlay.style.display = "none";
+  }
+
+  function endRun(reasonText) {
+    state.running = false;
+
+    // Best score updates
+    if (state.score > state.best) {
+      state.best = state.score;
+      saveBest();
+    }
+
+    const title = "Try again";
+    const msg = `${reasonText}\n\nYou reached: ${state.score}\nBest: ${state.best}`;
+    overlayOn(title, msg, true);
+  }
+
+  function overlayOn(title, text, showButtons) {
+    cardTitle.textContent = title;
+    cardText.textContent = text;
+    overlay.style.display = "grid";
+
+    playEndlessBtn.style.display = showButtons ? "inline-flex" : "none";
+    playDailyBtn.style.display = showButtons ? "inline-flex" : "none";
+  }
+
+  // ---------- Update & Draw ----------
+  let last = performance.now();
+
+  function update(dt) {
+    // physics
+    state.vy += state.gravity * dt;
+    state.vy = clamp(state.vy, -1200, state.maxFall);
+    state.y += state.vy * dt;
+
+    // bounds
+    if (state.y < state.r) {
+      state.y = state.r;
+      state.vy *= -0.35;
+      applyHit(); // ceiling "bump"
+    }
+    if (state.y > state.height - state.r) {
+      state.y = state.height - state.r;
+      applyHit(); // floor "stumble" (not instant death)
+    }
+
+    // dynamic difficulty (slightly faster over time, but softened by low light)
+    const targetScroll = state.baseScroll + state.score * 5.5;
+    state.scroll = targetScroll * (0.78 + 0.22 * state.light);
+
+    // spawn
+    state.spawnTimer += dt;
+    const spawnEvery = state.mode === "daily" ? 1.2 : state.spawnEvery;
+    if (state.spawnTimer >= spawnEvery) {
+      state.spawnTimer = 0;
+      spawnPipe(state.width + 40);
+    }
+
+    // move pipes
+    for (const p of state.pipes) {
+      p.x -= state.scroll * dt;
+    }
+    state.pipes = state.pipes.filter(p => p.x + p.w > -50);
+
+    // collisions & scoring
+    for (const p of state.pipes) {
+      const gapTop = p.gapY - p.gapH / 2;
+      const gapBot = p.gapY + p.gapH / 2;
+
+      // Rects: top pipe and bottom pipe
+      const topRect = { x: p.x, y: 0, w: p.w, h: gapTop };
+      const botRect = { x: p.x, y: gapBot, w: p.w, h: state.height - gapBot };
+
+      const hitTop = circleRectCollide(state.x, state.y, state.r, topRect.x, topRect.y, topRect.w, topRect.h);
+      const hitBot = circleRectCollide(state.x, state.y, state.r, botRect.x, botRect.y, botRect.w, botRect.h);
+
+      if (hitTop || hitBot) applyHit();
+
+      // passed scoring
+      if (!state.passed.has(p.id) && p.x + p.w < state.x - state.r) {
+        state.passed.add(p.id);
+        state.score += 1;
+        beep(520, 0.03, 0.02);
+      }
+    }
+
+    // light regeneration: reward calm/coast (don’t spam)
+    // "coast" if vy positive and not recently tapping hard (approx via vy)
+    const calm = Math.abs(state.vy) < 260 ? 1 : 0;
+    const coastBonus = calm ? state.lightRegenCoastBonus : 0;
+    const regen = (state.lightRegenPerSec + coastBonus) * dt;
+    state.light = clamp(state.light + regen, state.lightFloor, 1);
+
+    // message decay
+    if (state.messageT > 0) state.messageT -= dt;
+    else state.message = "";
+
+    // very gentle fail if you’re stuck at 0 light but didn’t trigger (safety)
+    if (state.light <= 0.0001) endRun("Your light faded.");
+  }
+
+  function draw() {
+    const w = state.width;
+    const h = state.height;
+
+    // Background
+    ctx.clearRect(0, 0, w, h);
+
+    // subtle stars
+    ctx.globalAlpha = 0.25;
+    ctx.fillStyle = "white";
+    for (let i = 0; i < 28; i++) {
+      const x = (i * 97 + Math.floor(performance.now() / 25)) % w;
+      const y = (i * 53) % h;
+      ctx.fillRect(x, y, 2, 2);
+    }
+    ctx.globalAlpha = 1;
+
+    // pipes (sin / darkness): matte black, soft edge
+    for (const p of state.pipes) {
+      const gapTop = p.gapY - p.gapH / 2;
+      const gapBot = p.gapY + p.gapH / 2;
+
+      ctx.fillStyle = "rgba(0,0,0,0.78)";
+      roundRect(p.x, 0, p.w, gapTop, 10);
+      roundRect(p.x, gapBot, p.w, h - gapBot, 10);
+
+      // thin rim to separate from bg (subtle)
+      ctx.strokeStyle = "rgba(255,255,255,0.08)";
+      ctx.lineWidth = 2;
+      strokeRoundRect(p.x, 0, p.w, gapTop, 10);
+      strokeRoundRect(p.x, gapBot, p.w, h - gapBot, 10);
+    }
+
+    // Player "light"
+    const glow = 18 + 34 * state.light;
+    const alpha = 0.25 + 0.55 * state.light;
+
+    // glow
+    ctx.beginPath();
+    ctx.arc(state.x, state.y, glow, 0, Math.PI * 2);
+    ctx.fillStyle = `rgba(255,255,255,${alpha * 0.12})`;
+    ctx.fill();
+
+    // body
+    ctx.beginPath();
+    ctx.arc(state.x, state.y, state.r, 0, Math.PI * 2);
+    ctx.fillStyle = `rgba(255,255,255,${0.85})`;
+    ctx.fill();
+
+    // HUD: score + light bar
+    ctx.font = "700 16px ui-sans-serif, system-ui";
+    ctx.fillStyle = "rgba(255,255,255,0.85)";
+    ctx.fillText(`Score: ${state.score}`, 14, 26);
+
+    // light bar
+    const bx = 14, by = 40, bw = 160, bh = 10;
+    ctx.fillStyle = "rgba(255,255,255,0.10)";
+    roundRect(bx, by, bw, bh, 999);
+    ctx.fillStyle = `rgba(255,255,255,${0.20 + 0.65 * state.light})`;
+    roundRect(bx, by, bw * state.light, bh, 999);
+
+    ctx.font = "600 12px ui-sans-serif, system-ui";
+    ctx.fillStyle = "rgba(255,255,255,0.60)";
+    ctx.fillText(`Light`, bx + bw + 10, by + 10);
+
+    // message
+    if (state.message) {
+      ctx.font = "700 13px ui-sans-serif, system-ui";
+      ctx.fillStyle = "rgba(255,255,255,0.72)";
+      ctx.fillText(state.message, 14, 70);
+    }
+
+    // subtle vignette
+    ctx.globalAlpha = 0.25;
+    const grd = ctx.createLinearGradient(0, 0, 0, h);
+    grd.addColorStop(0, "rgba(0,0,0,0.25)");
+    grd.addColorStop(1, "rgba(0,0,0,0.55)");
+    ctx.fillStyle = grd;
+    ctx.fillRect(0, 0, w, h);
+    ctx.globalAlpha = 1;
+
+    // quick reminder when not running
+    if (!state.running && overlay.style.display === "none") {
+      ctx.font = "700 14px ui-sans-serif, system-ui";
+      ctx.fillStyle = "rgba(255,255,255,0.70)";
+      ctx.fillText("Tap / Space to start", 14, h - 18);
+    }
+  }
+
+  function roundRect(x, y, w, h, r) {
+    const rr = Math.min(r, w / 2, h / 2);
+    ctx.beginPath();
+    ctx.moveTo(x + rr, y);
+    ctx.arcTo(x + w, y, x + w, y + h, rr);
+    ctx.arcTo(x + w, y + h, x, y + h, rr);
+    ctx.arcTo(x, y + h, x, y, rr);
+    ctx.arcTo(x, y, x + w, y, rr);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  function strokeRoundRect(x, y, w, h, r) {
+    const rr = Math.min(r, w / 2, h / 2);
+    ctx.beginPath();
+    ctx.moveTo(x + rr, y);
+    ctx.arcTo(x + w, y, x + w, y + h, rr);
+    ctx.arcTo(x + w, y + h, x, y + h, rr);
+    ctx.arcTo(x, y + h, x, y, rr);
+    ctx.arcTo(x, y, x + w, y, rr);
+    ctx.closePath();
+    ctx.stroke();
+  }
+
+  function loop() {
+    const now = performance.now();
+    const dt = Math.min(0.033, (now - last) / 1000);
+    last = now;
+
+    if (state.running) update(dt);
+    draw();
+    requestAnimationFrame(loop);
+  }
+
+  // ---------- UI Wiring ----------
+  playEndlessBtn.addEventListener("click", () => {
+    setMode("endless");
+    startRun();
+  });
+
+  playDailyBtn.addEventListener("click", () => {
+    setMode("daily");
+    startRun();
+  });
+
+  // Start on overlay
+  function showStartOverlay() {
+    cardTitle.textContent = "Daily Walk";
+    cardText.textContent = "Tap / Space to rise.\nAvoid the darkness.\nKeep your light.";
+    overlay.style.display = "grid";
+    playEndlessBtn.style.display = "inline-flex";
+    playDailyBtn.style.display = "inline-flex";
+  }
+
+  // Input events
+  window.addEventListener("keydown", (e) => {
+    if (e.code === "Space") {
+      e.preventDefault();
+      if (!state.running && overlay.style.display === "grid") {
+        // If overlay visible, default to Endless on space
+        setMode("endless");
+        startRun();
+        return;
+      }
+      flap();
+    }
+    if (e.key.toLowerCase() === "r") {
+      if (state.running) endRun("Restarted.");
+      else showStartOverlay();
+    }
+    if (e.key.toLowerCase() === "m") toggleMute();
+  });
+
+  canvas.addEventListener("pointerdown", (e) => {
+    e.preventDefault();
+    if (!state.running && overlay.style.display === "grid") {
+      setMode("endless");
+      startRun();
+      return;
+    }
+    flap();
+  });
+
+  // ---------- Boot ----------
+  function boot() {
+    resize();
+    loadBest();
+    loadDailyMeta();
+    setMode("endless");
+    resetRun();
+    showStartOverlay();
+    loop();
+  }
+
+  window.addEventListener("resize", () => {
+    resize();
+    // keep player relative after resize
+    state.x = Math.round(state.width * 0.28);
+    state.y = clamp(state.y, state.r, state.height - state.r);
+  });
+
+  boot();
+})();
